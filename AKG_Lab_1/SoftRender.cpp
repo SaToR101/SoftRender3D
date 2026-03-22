@@ -36,6 +36,15 @@ Vec3 cross(const Vec3& a, const Vec3& b) {
 float dot(const Vec3& a, const Vec3& b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 
 struct Vec4 { float x, y, z, w; };
+
+Vec4 operator+(const Vec4& a, const Vec4& b) { return { a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w }; }
+Vec4 operator-(const Vec4& a, const Vec4& b) { return { a.x - b.x, a.y - b.y, a.z - b.z, a.w - b.w }; }
+Vec4 operator*(const Vec4& a, float s) { return { a.x * s, a.y * s, a.z * s, a.w * s }; }
+
+Vec4 Lerp(const Vec4& a, const Vec4& b, float t) {
+    return a + (b - a) * t;
+}
+
 struct Matrix4 { float m[4][4]; };
 
 Vec4 MultiplyMV(const Matrix4& M, const Vec4& V) {
@@ -173,6 +182,57 @@ void DrawLine(int x0, int y0, int x1, int y1, uint32_t color) {
         if (e2 <= dx) { err += dx; y0 += sy; }
     }
 }
+
+
+int ClipTriangleAgainstNearPlane(Vec4 in_tri[3], Vec4 out_tri1[3], Vec4 out_tri2[3]) {
+    const float Z_NEAR = 0.1f; 
+
+    const Vec4* inside[3];  int insideCount = 0;
+    const Vec4* outside[3]; int outsideCount = 0;
+
+    // Сортируем вершины: какие перед экраном, какие за головой камеры
+    for (int i = 0; i < 3; i++) {
+        if (in_tri[i].w >= Z_NEAR) {
+            inside[insideCount++] = &in_tri[i];
+        }
+        else {
+            outside[outsideCount++] = &in_tri[i];
+        }
+    }
+
+    // Лямбда-функция для поиска точки пробития экрана
+    auto IntersectPlane = [&](const Vec4& pInside, const Vec4& pOutside) {
+        float t = (Z_NEAR - pInside.w) / (pOutside.w - pInside.w);
+        return Lerp(pInside, pOutside, t);
+        };
+
+    if (insideCount == 0) return 0; // Весь треугольник сзади
+
+    if (insideCount == 3) {         // Весь треугольник спереди
+        out_tri1[0] = *inside[0]; out_tri1[1] = *inside[1]; out_tri1[2] = *inside[2];
+        return 1;
+    }
+
+    if (insideCount == 1 && outsideCount == 2) { // Остался один маленький треугольник
+        out_tri1[0] = *inside[0];
+        out_tri1[1] = IntersectPlane(*inside[0], *outside[0]);
+        out_tri1[2] = IntersectPlane(*inside[0], *outside[1]);
+        return 1;
+    }
+
+    if (insideCount == 2 && outsideCount == 1) { // Получился четырехугольник (режем на 2 треугольника)
+        out_tri1[0] = *inside[0];
+        out_tri1[1] = *inside[1];
+        out_tri1[2] = IntersectPlane(*inside[0], *outside[0]);
+
+        out_tri2[0] = *inside[1];
+        out_tri2[1] = out_tri1[2];
+        out_tri2[2] = IntersectPlane(*inside[1], *outside[0]);
+        return 2;
+    }
+    return 0;
+}
+
 
 LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
     switch (uMsg) {
@@ -325,21 +385,30 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
             Matrix4 vp = MultiplyMM(proj, view);
 
             if (!modelFaces.empty()) {
-                Vec3 p[3];
                 for (const auto& face : modelFaces) {
-                    bool visible = true;
+
+                    // 1. Умножаем вершины на матрицы (переводим в Clip Space)
+                    Vec4 clipSpaceVerts[3];
                     for (int i = 0; i < 3; ++i) {
                         Vec4 v = { modelVertices[face.v[i]].x, modelVertices[face.v[i]].y, modelVertices[face.v[i]].z, 1.0f };
-                        Vec4 t = MultiplyMV(vp, v);
-
-                        if (t.w < 0.1f) { visible = false; break; }
-
-                        float invW = 1.0f / t.w;
-                        p[i].x = (t.x * invW + 1.0f) * 0.5f * screenWidth;
-                        p[i].y = (1.0f - t.y * invW) * 0.5f * screenHeight;
+                        clipSpaceVerts[i] = MultiplyMV(vp, v);
                     }
 
-                    if (visible) {
+                    // 2. Отсекаем треугольник об экран! 
+                    Vec4 clippedTriangles[2][3];
+                    int numTriangles = ClipTriangleAgainstNearPlane(clipSpaceVerts, clippedTriangles[0], clippedTriangles[1]);
+
+                    // 3. Рисуем только то, что осталось после обрезки
+                    for (int t = 0; t < numTriangles; t++) {
+                        Vec3 p[3];
+                        for (int i = 0; i < 3; ++i) {
+                            // Perspective Divide (создает эффект перспективы)
+                            float invW = 1.0f / clippedTriangles[t][i].w;
+                            p[i].x = (clippedTriangles[t][i].x * invW + 1.0f) * 0.5f * screenWidth;
+                            p[i].y = (1.0f - clippedTriangles[t][i].y * invW) * 0.5f * screenHeight;
+                        }
+
+                        // Рисуем линии нового обрезанного треугольника
                         DrawLine((int)p[0].x, (int)p[0].y, (int)p[1].x, (int)p[1].y, 0x00FFFF);
                         DrawLine((int)p[1].x, (int)p[1].y, (int)p[2].x, (int)p[2].y, 0x00FFFF);
                         DrawLine((int)p[2].x, (int)p[2].y, (int)p[0].x, (int)p[0].y, 0x00FFFF);
