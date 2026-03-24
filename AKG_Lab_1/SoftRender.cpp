@@ -157,9 +157,13 @@ std::string OpenFileDialog(HWND owner) {
     return "";
 }
 uint32_t* pixelBuffer = nullptr;
+float* zBuffer = nullptr;
 float cameraYaw = 0.0f;
 float cameraPitch = 0.0f;
 float cameraDist = 5.0f;
+int currentLab = 1;
+bool lightDirMobility = true;
+Vec3 lightDir = { 0.0f, 0.0f, 1.0f };
 Vec3 cameraTarget = { 0, 0, 0 };
 POINT lastMousePos;
 
@@ -180,6 +184,54 @@ void DrawLine(int x0, int y0, int x1, int y1, uint32_t color) {
         e2 = 2 * err;
         if (e2 >= dy) { err += dy; x0 += sx; }
         if (e2 <= dx) { err += dx; y0 += sy; }
+    }
+}
+
+void DrawTriangle(Vec3 p0, Vec3 p1, Vec3 p2, uint32_t color) {
+    int minX = std::max(0, (int)std::min({ p0.x, p1.x, p2.x }));
+    int minY = std::max(0, (int)std::min({ p0.y, p1.y, p2.y }));
+    int maxX = std::min(screenWidth - 1, (int)std::max({ p0.x, p1.x, p2.x }));
+    int maxY = std::min(screenHeight - 1, (int)std::max({ p0.y, p1.y, p2.y }));
+
+    auto EdgeFunction = [](const Vec3& v0, const Vec3& v1, const Vec3& p) {
+        return (v1.x - v0.x) * (p.y - v0.y) - (v1.y - v0.y) * (p.x - v0.x);
+        };
+
+    // Площадь всего треугольника (нужна для расчета доли каждого пикселя)
+    float area = EdgeFunction(p0, p1, p2);
+    if (area == 0) return; // Защита от деления на ноль (если треугольник выродился в линию)
+
+    for (int y = minY; y <= maxY; y++) {
+        for (int x = minX; x <= maxX; x++) {
+            Vec3 p = { (float)x, (float)y, 0 };
+
+            float w0 = EdgeFunction(p1, p2, p);
+            float w1 = EdgeFunction(p2, p0, p);
+            float w2 = EdgeFunction(p0, p1, p);
+
+            bool isInside = (w0 >= 0 && w1 >= 0 && w2 >= 0) || (w0 <= 0 && w1 <= 0 && w2 <= 0);
+
+            if (isInside) {
+                // Превращаем w0, w1, w2 в проценты (от 0.0 до 1.0)
+                w0 /= area;
+                w1 /= area;
+                w2 /= area;
+
+                // Магия интерполяции! Вычисляем глубину (Z) именно в этом конкретном пикселе
+                // (смешиваем глубины трех вершин пропорционально расстоянию до них)
+                float currentDepth = w0 * p0.z + w1 * p1.z + w2 * p2.z;
+
+                // Индекс пикселя в одномерном массиве
+                int index = y * screenWidth + x;
+
+                // ТОТ САМЫЙ Z-БУФЕР ТЕСТ!
+                // Если наша глубина МЕНЬШЕ, чем та, что уже записана (мы ближе к камере)
+                if (currentDepth < zBuffer[index]) {
+                    zBuffer[index] = currentDepth; // Записываем новую глубину
+                    pixelBuffer[index] = color;    // И только тогда закрашиваем пиксель!
+                }
+            }
+        }
     }
 }
 
@@ -244,9 +296,16 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
         if (wParam == 'E') {
             cameraTarget = {0, 0, 0};
         }
+        if (wParam == 'L') {
+            lightDirMobility = !lightDirMobility;
+        }
         if (wParam == VK_ESCAPE) {
             PostQuitMessage(0);
         }
+        if (wParam == '1') { currentLab = 1; }
+        if (wParam == '2') { currentLab = 2; }
+        if (wParam == '3') { currentLab = 3; }
+        if (wParam == '4') { currentLab = 4; }
         return 0;
 
 
@@ -346,6 +405,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
 
 
     pixelBuffer = new uint32_t[screenWidth * screenHeight];
+    zBuffer = new float[screenWidth * screenHeight];
     HDC hdc = GetDC(hwnd);
 
     BITMAPINFO bmi = { 0 };
@@ -357,8 +417,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     bmi.bmiHeader.biCompression = BI_RGB;
 
 
-    modelVertices = { {-1,-1,-1}, {1,-1,-1}, {1,-1,1}, {-1,-1,1}, {0,1,0} };
-    modelFaces = { {0,1,4}, {1,2,4}, {2,3,4}, {3,0,4}, {0,3,2}, {0,2,1} };
+    modelVertices = {{-1,-1,1}, {1,-1,1}, {1,-1,-1},{-1,-1,-1},{0,1,0}};
+    modelFaces = {{0,1,4},{1,2,4},{2,3,4},{3,0,4},{0,3,2},{0,2,1}};
     NormalizeModel();
 
     MSG msg = { };
@@ -371,6 +431,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         else {
 
             std::fill(pixelBuffer, pixelBuffer + screenWidth * screenHeight, 0x000000);
+            std::fill(zBuffer, zBuffer + screenWidth * screenHeight, std::numeric_limits<float>::infinity());
 
 
             Vec3 camOffset;
@@ -385,41 +446,81 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
             Matrix4 vp = MultiplyMM(proj, view);
 
             if (!modelFaces.empty()) {
-                for (const auto& face : modelFaces) {
+    for (const auto& face : modelFaces) {
+        
+        // 1. Берем вершины
+        Vec3 v0 = modelVertices[face.v[0]];
+        Vec3 v1 = modelVertices[face.v[1]];
+        Vec3 v2 = modelVertices[face.v[2]];
 
-                    // 1. Умножаем вершины на матрицы (переводим в Clip Space)
-                    Vec4 clipSpaceVerts[3];
-                    for (int i = 0; i < 3; ++i) {
-                        Vec4 v = { modelVertices[face.v[i]].x, modelVertices[face.v[i]].y, modelVertices[face.v[i]].z, 1.0f };
-                        clipSpaceVerts[i] = MultiplyMV(vp, v);
-                    }
+        // 2. Находим нормаль (она нужна и для отсечения, и для света)
+        Vec3 edge1 = v1 - v0;
+        Vec3 edge2 = v2 - v0;
+        Vec3 normal = cross(edge1, edge2).normalize();
 
-                    // 2. Отсекаем треугольник об экран! 
-                    Vec4 clippedTriangles[2][3];
-                    int numTriangles = ClipTriangleAgainstNearPlane(clipSpaceVerts, clippedTriangles[0], clippedTriangles[1]);
-
-                    // 3. Рисуем только то, что осталось после обрезки
-                    for (int t = 0; t < numTriangles; t++) {
-                        Vec3 p[3];
-                        for (int i = 0; i < 3; ++i) {
-                            // Perspective Divide (создает эффект перспективы)
-                            float invW = 1.0f / clippedTriangles[t][i].w;
-                            p[i].x = (clippedTriangles[t][i].x * invW + 1.0f) * 0.5f * screenWidth;
-                            p[i].y = (1.0f - clippedTriangles[t][i].y * invW) * 0.5f * screenHeight;
-                        }
-
-                        // Рисуем линии нового обрезанного треугольника
-                        DrawLine((int)p[0].x, (int)p[0].y, (int)p[1].x, (int)p[1].y, 0x00FFFF);
-                        DrawLine((int)p[1].x, (int)p[1].y, (int)p[2].x, (int)p[2].y, 0x00FFFF);
-                        DrawLine((int)p[2].x, (int)p[2].y, (int)p[0].x, (int)p[0].y, 0x00FFFF);
-                    }
-                }
+        // 3. Отсечение задних граней (только со 2 лабы)
+        if (currentLab >= 2) {
+            Vec3 viewDir = (camPos - v0).normalize();
+            if (dot(normal, viewDir) < 0.0f) {
+                continue; // Выбрасываем треугольник
             }
+        }
+
+        // =======================================================
+        // 4. ВЫЧИСЛЯЕМ ЦВЕТ ЗДЕСЬ! (Вне всяких внутренних циклов)
+        // =======================================================
+
+        if (lightDirMobility) lightDir = (camPos - cameraTarget).normalize();
+
+        float intensity = 1.0f; // Для Лабы 1 свет максимальный (белый)
+        if (currentLab >= 2) {
+            intensity = dot(normal, lightDir);
+            if (intensity < 0.0f) intensity = 0.0f;
+            intensity = 0.2f + 0.8f * intensity; // Немного фонового света
+        }
+        uint8_t colorValue = (uint8_t)(255.0f * intensity);
+        // Эта переменная теперь видна до самого конца цикла грани!
+        uint32_t triangleColor = (colorValue << 16) | (colorValue << 8) | colorValue;
+        // =======================================================
+
+
+        // 5. Перевод в Clip Space и отсечение об экран (твой старый код)
+        Vec4 clipSpaceVerts[3];
+        for (int i = 0; i < 3; ++i) {
+            Vec4 v = { modelVertices[face.v[i]].x, modelVertices[face.v[i]].y, modelVertices[face.v[i]].z, 1.0f };
+            clipSpaceVerts[i] = MultiplyMV(vp, v);
+        }
+
+        Vec4 clippedTriangles[2][3]; 
+        int numTriangles = ClipTriangleAgainstNearPlane(clipSpaceVerts, clippedTriangles[0], clippedTriangles[1]);
+
+        // 6. Цикл отрисовки получившихся треугольников
+        for (int t = 0; t < numTriangles; t++) {
+            Vec3 p[3];
+            for (int i = 0; i < 3; ++i) {
+                float invW = 1.0f / clippedTriangles[t][i].w;
+                p[i].x = (clippedTriangles[t][i].x * invW + 1.0f) * 0.5f * screenWidth;
+                p[i].y = (1.0f - clippedTriangles[t][i].y * invW) * 0.5f * screenHeight;
+                p[i].z = clippedTriangles[t][i].z * invW; // Глубина для Z-буфера
+            }
+
+
+            if (currentLab == 1) {
+                DrawLine((int)p[0].x, (int)p[0].y, (int)p[1].x, (int)p[1].y, 0x00FFFF);
+                DrawLine((int)p[1].x, (int)p[1].y, (int)p[2].x, (int)p[2].y, 0x00FFFF);
+                DrawLine((int)p[2].x, (int)p[2].y, (int)p[0].x, (int)p[0].y, 0x00FFFF);
+            } 
+            else if (currentLab >= 2) {
+                DrawTriangle(p[0], p[1], p[2], triangleColor); 
+            }
+        }
+    }
+}
 
             StretchDIBits(hdc, 0, 0, screenWidth, screenHeight, 0, 0, screenWidth, screenHeight, pixelBuffer, &bmi, DIB_RGB_COLORS, SRCCOPY);
         }
     }
-
+    delete[] zBuffer;
     delete[] pixelBuffer;
     return 0;
 }
