@@ -433,7 +433,6 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
             std::fill(pixelBuffer, pixelBuffer + screenWidth * screenHeight, 0x000000);
             std::fill(zBuffer, zBuffer + screenWidth * screenHeight, std::numeric_limits<float>::infinity());
 
-
             Vec3 camOffset;
             camOffset.x = cameraDist * std::sin(cameraYaw) * std::cos(cameraPitch);
             camOffset.y = cameraDist * std::sin(cameraPitch);
