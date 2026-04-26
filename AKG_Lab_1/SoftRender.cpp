@@ -46,17 +46,17 @@ Vec4 Lerp(const Vec4& a, const Vec4& b, float t) {
 }
 
 struct Vertex {
-    Vec4 posClip;  // Позиция на экране (для обрезки и отрисовки)
-    Vec3 posWorld; // Реальная позиция в 3D мире (для расчета света)
-    Vec3 normal;   // Вектор нормали (куда смотрит эта точка)
+    Vec4 posClip;  
+    Vec3 posWorld; 
+    Vec3 normal;  
 };
 
-// Функция для интерполяции (смешивания) всех данных новой вершины при отсечении
+
 Vertex LerpVertex(const Vertex& a, const Vertex& b, float t) {
     Vertex res;
     res.posClip = Lerp(a.posClip, b.posClip, t);
     res.posWorld = a.posWorld + (b.posWorld - a.posWorld) * t;
-    res.normal = (a.normal + (b.normal - a.normal) * t).normalize(); // Нормаль тоже плавно смешивается!
+    res.normal = (a.normal + (b.normal - a.normal) * t).normalize();
     return res;
 }
 
@@ -133,25 +133,21 @@ void NormalizeModel() {
 }
 
 void CalculateNormals() {
-    // Выделяем память под нормали (столько же, сколько вершин) и заполняем нулями
     modelNormals.assign(modelVertices.size(), { 0, 0, 0 });
 
-    // Проходим по всем треугольникам
     for (const auto& face : modelFaces) {
         Vec3 v0 = modelVertices[face.v[0]];
         Vec3 v1 = modelVertices[face.v[1]];
         Vec3 v2 = modelVertices[face.v[2]];
 
-        // Находим перпендикуляр (нормаль) именно этого треугольника
+
         Vec3 normal = cross(v1 - v0, v2 - v0).normalize();
 
-        // ПРИБАВЛЯЕМ эту нормаль к каждой из 3-х вершин треугольника
         modelNormals[face.v[0]] += normal;
         modelNormals[face.v[1]] += normal;
         modelNormals[face.v[2]] += normal;
     }
 
-    // Проходим по всем вершинам и нормализуем (усредняем) получившиеся векторы
     for (auto& n : modelNormals) {
         n = n.normalize();
     }
@@ -206,8 +202,34 @@ float cameraDist = 5.0f;
 int currentLab = 1;
 bool lightDirMobility = true;
 Vec3 lightDir = { 0.0f, 0.0f, 1.0f };
+Vec3 localLightDir;
 Vec3 cameraTarget = { 0, 0, 0 };
 POINT lastMousePos;
+
+struct PointLight {
+    Vec3 pos;    
+    Vec3 color;  
+};
+
+std::vector<PointLight> placedLights;
+bool isFlashlightOn = true;           
+bool showUI = false;                  
+
+
+int uiFocus = 0;
+std::string strObjColor = "200 200 200";
+std::string strLightColor = "255 255 255";
+
+Vec3 currentObjColor = { 200, 200, 200 };
+Vec3 currentLightColor = { 255, 255, 255 };
+
+Vec3 ParseColor(const std::string& str) {
+    std::stringstream ss(str);
+    int r = 255, g = 255, b = 255;
+    ss >> r >> g >> b;
+    return { (float)std::clamp(r, 0, 255), (float)std::clamp(g, 0, 255), (float)std::clamp(b, 0, 255) };
+}
+
 
 
 void DrawLine(int x0, int y0, int x1, int y1, uint32_t color) {
@@ -230,7 +252,6 @@ void DrawLine(int x0, int y0, int x1, int y1, uint32_t color) {
 }
 
 void DrawTriangle(Vertex v0, Vertex v1, Vertex v2, uint32_t flatColor, Vec3 camPos) {
-    // Вытаскиваем экранные координаты (x, y) и глубину (z)
     Vec3 p0 = { v0.posClip.x, v0.posClip.y, v0.posClip.z };
     Vec3 p1 = { v1.posClip.x, v1.posClip.y, v1.posClip.z };
     Vec3 p2 = { v2.posClip.x, v2.posClip.y, v2.posClip.z };
@@ -264,53 +285,51 @@ void DrawTriangle(Vertex v0, Vertex v1, Vertex v2, uint32_t flatColor, Vec3 camP
                 if (currentDepth < zBuffer[index]) {
                     zBuffer[index] = currentDepth;
 
-                    // --- ЛАБА 2: Просто заливка (Flat Shading) ---
+
                     if (currentLab == 2) {
                         pixelBuffer[index] = flatColor;
                     }
-                    // --- ЛАБА 3: Затенение по ФОНГУ (Per-Pixel Lighting) ---
+
                     else if (currentLab >= 3) {
-                        // 1. ИНТЕРПОЛЯЦИЯ: Узнаем точную 3D-позицию и нормаль для ЭТОГО пикселя
                         Vec3 fragPos = v0.posWorld * w0 + v1.posWorld * w1 + v2.posWorld * w2;
                         Vec3 fragNorm = (v0.normal * w0 + v1.normal * w1 + v2.normal * w2).normalize();
-
-                        // 2. Вектора: Свет (L) и Взгляд (V)
-                        Vec3 L = lightDir.normalize();
                         Vec3 V = (camPos - fragPos).normalize();
 
-                        //Vec3 baseColor = { 220.0f, 100.0f, 50.0f };
-                        Vec3 baseColor = { 50.0f, 100.0f, 220.0f };
 
-                        // КОМПОНЕНТА 1: Фоновое освещение (Ambient)
-                        float ambientStrength = 0.3f; // Всегда есть 10% света
-                        Vec3 ambient = baseColor * ambientStrength;
+                        Vec3 finalColorVec = currentObjColor * 0.2f;
 
-                        // КОМПОНЕНТА 2: Рассеянный свет (Diffuse)
-                        float diff = std::max(0.0f, dot(fragNorm, L));
-                        Vec3 diffuse = baseColor * diff;
 
-                        // КОМПОНЕНТА 3: БЛИК (Specular)
-                        float specularStrength = 0.8f; // Сила блика
-                        int shininess = 64;            // Коэффициент гладкости (чем больше, тем меньше и четче блик)
+                        auto CalcLight = [&](Vec3 lPos, Vec3 lColor) {
+                            Vec3 L = (lPos - fragPos).normalize();
 
-                        // Вектор отражения света от поверхности (формула 3.4 из методички, адаптированная)
-                        Vec3 R = (fragNorm * (2.0f * dot(fragNorm, L))) - L;
 
-                        float spec = std::pow(std::max(0.0f, dot(R, V)), shininess);
+                            float diff = std::max(0.0f, dot(fragNorm, L));
+                            Vec3 diffuse = (currentObjColor * diff);
 
-                        // --- ИДЕАЛЬНЫЙ ФИКС ПЕРЕХОДА В ТЕНЬ ---
-                        // Создаем множитель, который равен 1.0 (полный блик) на свету,
-                        // но стремительно и ПЛАВНО падает до 0.0 у самой границы тени (когда diff приближается к нулю).
-                        float fade = std::min(diff * 4.0f, 1.0f);
-                        spec = spec * fade; // Умножаем блик на это затухание
 
-                        Vec3 specular = { 190.0f, 190.0f, 255.0f }; // Блик всегда цвета лампочки (белый)
-                        specular = specular * (spec * specularStrength);
+                            float spec = 0.0f;
+                            if (diff > 0.0f) {
+                                Vec3 H = (L + V).normalize();                        
+                                spec = std::pow(std::max(0.0f, dot(fragNorm, H)), 128); 
+                                spec *= std::min(diff * 4.0f, 1.0f);
+                            }
+                            Vec3 specular = lColor * (spec * 0.8f);
 
-                        // ИТОГ: Складываем все три компоненты света (Формула 3.5)
-                        Vec3 finalColorVec = ambient + diffuse + specular;
+                            Vec3 lightColorFactor = { lColor.x / 255.0f, lColor.y / 255.0f, lColor.z / 255.0f };
+                            return Vec3{ (diffuse.x + specular.x) * lightColorFactor.x,
+                                         (diffuse.y + specular.y) * lightColorFactor.y,
+                                         (diffuse.z + specular.z) * lightColorFactor.z };
+                            };
 
-                        // Защита от пересвета (цвет не может быть больше 255)
+                        if (isFlashlightOn) {
+                            finalColorVec += CalcLight(camPos, currentLightColor);
+                        }
+
+
+                        for (const auto& light : placedLights) {
+                            finalColorVec += CalcLight(light.pos, light.color);
+                        }
+
                         int r = std::min(255, (int)finalColorVec.x);
                         int g = std::min(255, (int)finalColorVec.y);
                         int b = std::min(255, (int)finalColorVec.z);
@@ -375,23 +394,61 @@ int ClipTriangleAgainstNearPlane(Vertex in_tri[3], Vertex out_tri1[3], Vertex ou
 LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
     switch (uMsg) {
     case WM_KEYDOWN:
+
+        if (wParam == VK_ESCAPE) PostQuitMessage(0);
+        if (wParam == 'C') showUI = !showUI;
+        if (wParam == VK_TAB && showUI) uiFocus = (uiFocus + 1) % 3;
+
         if (wParam == 'O') {
             std::string path = OpenFileDialog(hwnd);
             if (!path.empty()) LoadObj(path);
         }
-        if (wParam == 'E') {
-            cameraTarget = {0, 0, 0};
+        if (wParam == 'E') cameraTarget = { 0, 0, 0 };
+        if (wParam == 'L') lightDirMobility = !lightDirMobility;
+
+        if (currentLab >= 3) {
+            if (wParam == 'F') isFlashlightOn = !isFlashlightOn; 
+            if (wParam == 'Z' && (GetAsyncKeyState(VK_CONTROL) & 0x8000)) {
+                if (!placedLights.empty()) placedLights.pop_back(); 
+            }
         }
-        if (wParam == 'L') {
-            lightDirMobility = !lightDirMobility;
+
+  
+        if (showUI && uiFocus != 0) {
+            std::string* activeStr = (uiFocus == 1) ? &strObjColor : &strLightColor;
+
+            if (wParam == VK_BACK && !activeStr->empty()) {
+                activeStr->pop_back(); 
+            }
+            else if (wParam == VK_SPACE) {
+                if (activeStr->length() < 15) *activeStr += ' '; 
+            }
+            else if (wParam >= '0' && wParam <= '9') {
+                if (activeStr->length() < 15) *activeStr += (char)wParam;
+            }
+            else if (wParam >= VK_NUMPAD0 && wParam <= VK_NUMPAD9) {
+                if (activeStr->length() < 15) *activeStr += (char)('0' + (wParam - VK_NUMPAD0)); 
+            }
+
+   
+            if (uiFocus == 1) currentObjColor = ParseColor(strObjColor);
+            if (uiFocus == 2) currentLightColor = ParseColor(strLightColor);
         }
-        if (wParam == VK_ESCAPE) {
-            PostQuitMessage(0);
+
+        else {
+            if (wParam == '1') currentLab = 1;
+            if (wParam == '2') currentLab = 2;
+            if (wParam == '3') currentLab = 3;
+            if (wParam == '4') currentLab = 4;
+
+ 
+            if (wParam == VK_SPACE && isFlashlightOn && currentLab >= 3) {
+                Vec3 camPos = cameraTarget + Vec3{ cameraDist * std::sin(cameraYaw) * std::cos(cameraPitch),
+                                                   cameraDist * std::sin(cameraPitch),
+                                                   cameraDist * std::cos(cameraYaw) * std::cos(cameraPitch) };
+                placedLights.push_back({ camPos, currentLightColor });
+            }
         }
-        if (wParam == '1') { currentLab = 1; }
-        if (wParam == '2') { currentLab = 2; }
-        if (wParam == '3') { currentLab = 3; }
-        if (wParam == '4') { currentLab = 4; }
         return 0;
 
 
@@ -404,7 +461,6 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 
     case WM_LBUTTONUP:
     case WM_RBUTTONUP:
-
         if (!(wParam & MK_LBUTTON) && !(wParam & MK_RBUTTON)) {
             ReleaseCapture();
         }
@@ -421,22 +477,16 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
         bool rmb = wParam & MK_RBUTTON;
 
         if (lmb && rmb) {
-
-
             float speed = cameraDist * 0.002f;
-
             Vec3 forward = { std::sin(cameraYaw) * std::cos(cameraPitch), std::sin(cameraPitch), std::cos(cameraYaw) * std::cos(cameraPitch) };
             Vec3 upWorld = { 0, 1, 0 };
             Vec3 right = cross(upWorld, forward).normalize();
             Vec3 upCam = cross(forward, right).normalize();
 
-
             cameraTarget = cameraTarget + (right * (-dx * speed));
             cameraTarget = cameraTarget + (upCam * (dy * speed));
-
         }
         else if (lmb) {
-
             cameraYaw -= dx * 0.005f;
             cameraPitch -= dy * 0.005f;
             if (cameraPitch > 1.5f) cameraPitch = 1.5f;
@@ -492,7 +542,11 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
 
     pixelBuffer = new uint32_t[screenWidth * screenHeight];
     zBuffer = new float[screenWidth * screenHeight];
+
     HDC hdc = GetDC(hwnd);
+    HDC memDC = CreateCompatibleDC(hdc);
+    HBITMAP memBitmap = CreateCompatibleBitmap(hdc, screenWidth, screenHeight);
+    SelectObject(memDC, memBitmap);
 
     BITMAPINFO bmi = { 0 };
     bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -509,6 +563,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     CalculateNormals();
 
     MSG msg = { };
+
     while (true) {
         if (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
             if (msg.message == WM_QUIT) break;
@@ -532,64 +587,62 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
             Matrix4 vp = MultiplyMM(proj, view);
 
             if (!modelFaces.empty()) {
+                if (lightDirMobility) { lightDir = camPos; }
                 for (const auto& face : modelFaces) {
 
-                    // 1. Берем 3D-координаты вершин
                     Vec3 v0 = modelVertices[face.v[0]];
                     Vec3 v1 = modelVertices[face.v[1]];
                     Vec3 v2 = modelVertices[face.v[2]];
 
-                    // 2. Берем ГЛАДКИЕ нормали для этих вершин (которые мы считали в Шаге 1)
                     Vec3 n0 = modelNormals[face.v[0]];
                     Vec3 n1 = modelNormals[face.v[1]];
                     Vec3 n2 = modelNormals[face.v[2]];
 
-                    // 3. Считаем плоскую нормаль всего треугольника (нужна только для отсечения задних граней)
                     Vec3 flatNormal = cross(v1 - v0, v2 - v0).normalize();
 
                     // Отсечение задних граней (Backface Culling)
                     if (currentLab >= 2) {
                         Vec3 viewDir = (camPos - v0).normalize();
                         if (dot(flatNormal, viewDir) < 0.0f) {
-                            continue; // Выбрасываем треугольник
+                            continue; 
                         }
                     }
 
-                    // Обновляем направление света, чтобы он светил из камеры (твоя фишка)
-                    if (lightDirMobility) lightDir = (camPos - cameraTarget).normalize();
-
-                    // --- ЛАБА 2: Считаем ОДИН цвет на весь треугольник (Flat Shading) ---
                     uint32_t triangleColor = 0;
+
+
                     if (currentLab == 2) {
-                        float intensity = std::max(0.0f, dot(flatNormal, lightDir));
+                        Vec3 triangleCenter = (v0 + v1 + v2) * (1.0f / 3.0f);
+
+                        localLightDir = (lightDir - triangleCenter).normalize();
+
+                        float intensity = std::max(0.0f, dot(flatNormal, localLightDir));
+
                         intensity = 0.2f + 0.8f * intensity;
+
                         uint8_t colorValue = (uint8_t)(255.0f * intensity);
                         triangleColor = (colorValue << 16) | (colorValue << 8) | colorValue;
                     }
 
-                    // =========================================================
-                    // 4. УПАКОВКА В ВЕРШИНЫ (Готовим данные для отсечения и Фонга)
-                    // =========================================================
+
                     Vertex verts[3];
-                    // Умножаем на матрицы, чтобы получить координаты для экрана (posClip)
-                    // И сохраняем реальные 3D-координаты (posWorld) и нормаль (normal)
+    
                     verts[0] = { MultiplyMV(vp, {v0.x, v0.y, v0.z, 1.0f}), v0, n0 };
                     verts[1] = { MultiplyMV(vp, {v1.x, v1.y, v1.z, 1.0f}), v1, n1 };
                     verts[2] = { MultiplyMV(vp, {v2.x, v2.y, v2.z, 1.0f}), v2, n2 };
 
-                    // 5. Отсекаем об края экрана! (Теперь режутся структуры Vertex)
                     Vertex clippedTriangles[2][3];
                     int numTriangles = ClipTriangleAgainstNearPlane(verts, clippedTriangles[0], clippedTriangles[1]);
 
-                    // 6. Цикл отрисовки получившихся (отрезанных) треугольников
+ 
                     for (int t = 0; t < numTriangles; t++) {
 
-                        // Перевод в пиксели экрана (Perspective Divide)
+
                         for (int i = 0; i < 3; ++i) {
                             float invW = 1.0f / clippedTriangles[t][i].posClip.w;
                             clippedTriangles[t][i].posClip.x = (clippedTriangles[t][i].posClip.x * invW + 1.0f) * 0.5f * screenWidth;
                             clippedTriangles[t][i].posClip.y = (1.0f - clippedTriangles[t][i].posClip.y * invW) * 0.5f * screenHeight;
-                            clippedTriangles[t][i].posClip.z = clippedTriangles[t][i].posClip.z * invW; // Сохраняем Z
+                            clippedTriangles[t][i].posClip.z = clippedTriangles[t][i].posClip.z * invW; 
                         }
 
 
@@ -608,10 +661,66 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
                 }
             }
 
-            StretchDIBits(hdc, 0, 0, screenWidth, screenHeight, 0, 0, screenWidth, screenHeight, pixelBuffer, &bmi, DIB_RGB_COLORS, SRCCOPY);
+            StretchDIBits(memDC, 0, 0, screenWidth, screenHeight, 0, 0, screenWidth, screenHeight, pixelBuffer, &bmi, DIB_RGB_COLORS, SRCCOPY);
+
+
+            if (currentLab >= 2) {
+                for (const auto& light : placedLights) {
+                    Vec4 lp = MultiplyMV(vp, { light.pos.x, light.pos.y, light.pos.z, 1.0f });
+                    if (lp.w > 0.1f) {
+                        float invW = 1.0f / lp.w;
+                        int lx = (lp.x * invW + 1.0f) * 0.5f * screenWidth;
+                        int ly = (1.0f - lp.y * invW) * 0.5f * screenHeight;
+
+                        HPEN hPen = CreatePen(PS_SOLID, 2, RGB(light.color.z, light.color.y, light.color.x));
+                        HGDIOBJ oldPen = SelectObject(memDC, hPen);
+                        MoveToEx(memDC, lx - 5, ly, NULL); LineTo(memDC, lx + 5, ly);
+                        MoveToEx(memDC, lx, ly - 5, NULL); LineTo(memDC, lx, ly + 5);
+                        SelectObject(memDC, oldPen); DeleteObject(hPen);
+                    }
+                }
+            }
+
+    
+            if (showUI) {
+                int uiX = screenWidth - 250;
+                int uiY = 20;
+
+                SetBkMode(memDC, TRANSPARENT);
+                SetTextColor(memDC, RGB(255, 255, 255));
+                HPEN whitePen = CreatePen(PS_SOLID, 1, RGB(255, 255, 255));
+                HBRUSH nullBrush = (HBRUSH)GetStockObject(NULL_BRUSH);
+                HGDIOBJ oldP = SelectObject(memDC, whitePen);
+                HGDIOBJ oldB = SelectObject(memDC, nullBrush);
+
+                Rectangle(memDC, uiX, uiY, uiX + 230, uiY + 150);
+                TextOutA(memDC, uiX + 10, uiY + 10, "--- SCENE SETTINGS ---", 22);
+                TextOutA(memDC, uiX + 10, uiY + 125, "[TAB] Switch  [F] Flashlight", 28);
+
+                TextOutA(memDC, uiX + 10, uiY + 40, "Object RGB:", 11);
+                Rectangle(memDC, uiX + 100, uiY + 40, uiX + 220, uiY + 60);
+                if (uiFocus == 1) TextOutA(memDC, uiX + 85, uiY + 40, ">", 1);
+                TextOutA(memDC, uiX + 105, uiY + 42, strObjColor.c_str(), strObjColor.length());
+
+                TextOutA(memDC, uiX + 10, uiY + 80, "Light RGB:", 10);
+                Rectangle(memDC, uiX + 100, uiY + 80, uiX + 220, uiY + 100);
+                if (uiFocus == 2) TextOutA(memDC, uiX + 85, uiY + 80, ">", 1);
+                TextOutA(memDC, uiX + 105, uiY + 82, strLightColor.c_str(), strLightColor.length());
+
+                SelectObject(memDC, oldP); SelectObject(memDC, oldB); DeleteObject(whitePen);
+            }
+
+
+            BitBlt(hdc, 0, 0, screenWidth, screenHeight, memDC, 0, 0, SRCCOPY);
         }
     }
+
+
+    DeleteObject(memBitmap);
+    DeleteDC(memDC);
+    ReleaseDC(hwnd, hdc);
+
     delete[] zBuffer;
     delete[] pixelBuffer;
     return 0;
-}
+}// PBR gamma corection tone mapping (ACES HILL)
