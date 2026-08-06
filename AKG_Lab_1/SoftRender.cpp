@@ -16,6 +16,17 @@ int screenWidth = 800;
 int screenHeight = 600;
 const float PI = 3.14159265359f;
 
+
+struct Vec2 { float u, v; };
+
+Vec2 operator+(const Vec2& a, const Vec2& b) { return { a.u + b.u, a.v + b.v }; }
+Vec2 operator-(const Vec2& a, const Vec2& b) { return { a.u - b.u, a.v - b.v }; }
+Vec2 operator*(const Vec2& a, float s) { return { a.u * s, a.v * s }; }
+
+Vec2 Lerp(const Vec2& a, const Vec2& b, float t) {
+    return a + (b - a) * t;
+}
+
 struct Vec3 {
     float x, y, z;
     Vec3 normalize() const {
@@ -46,17 +57,22 @@ Vec4 Lerp(const Vec4& a, const Vec4& b, float t) {
 }
 
 struct Vertex {
-    Vec4 posClip;  
-    Vec3 posWorld; 
-    Vec3 normal;  
+    Vec4 posClip;
+    Vec3 posWorld;
+    Vec3 normal;
+    Vec2 uv;
+    Vec3 tangent;
+    Vec3 bitangent;
 };
-
 
 Vertex LerpVertex(const Vertex& a, const Vertex& b, float t) {
     Vertex res;
     res.posClip = Lerp(a.posClip, b.posClip, t);
     res.posWorld = a.posWorld + (b.posWorld - a.posWorld) * t;
     res.normal = (a.normal + (b.normal - a.normal) * t).normalize();
+    res.uv = Lerp(a.uv, b.uv, t);
+    res.tangent = (a.tangent + (b.tangent - a.tangent) * t).normalize();
+    res.bitangent = (a.bitangent + (b.bitangent - a.bitangent) * t).normalize();
     return res;
 }
 
@@ -102,8 +118,12 @@ Matrix4 Perspective(float fov, float aspect, float znear, float zfar) {
     return res;
 }
 
-struct Face { int v[3]; };
+struct Face {
+    int v[3];
+    int uv[3];
+};
 std::vector<Vec3> modelVertices;
+std::vector<Vec2> rawUVs;
 std::vector<Face> modelFaces;
 std::vector<Vec3> modelNormals;
 
@@ -155,7 +175,9 @@ void CalculateNormals() {
 
 bool LoadObj(const std::string& filename) {
     modelVertices.clear();
+    rawUVs.clear();
     modelFaces.clear();
+
     std::ifstream file(filename);
     if (!file.is_open()) return false;
 
@@ -166,20 +188,125 @@ bool LoadObj(const std::string& filename) {
             Vec3 v; ss >> v.x >> v.y >> v.z;
             modelVertices.push_back(v);
         }
+        else if (line.substr(0, 3) == "vt ") {
+            std::stringstream ss(line.substr(3));
+            Vec2 uv; ss >> uv.u >> uv.v;
+            rawUVs.push_back(uv);
+        }
         else if (line.substr(0, 2) == "f ") {
             std::stringstream ss(line.substr(2));
-            Face f;
-            for (int i = 0; i < 3; i++) {
-                std::string s; ss >> s;
-                f.v[i] = std::stoi(s.substr(0, s.find('/'))) - 1;
+            std::string s;
+            std::vector<std::string> tokens;
+
+            while (ss >> s) {
+                tokens.push_back(s);
             }
-            modelFaces.push_back(f);
+
+            auto ParseToken = [](const std::string& token, int& vIdx, int& uvIdx) {
+                size_t firstSlash = token.find('/');
+                size_t secondSlash = token.find('/', firstSlash + 1);
+                vIdx = std::stoi(token.substr(0, firstSlash)) - 1;
+
+                if (firstSlash != std::string::npos && secondSlash != std::string::npos && secondSlash > firstSlash + 1) {
+                    uvIdx = std::stoi(token.substr(firstSlash + 1, secondSlash - firstSlash - 1)) - 1;
+                }
+                else {
+                    uvIdx = 0;
+                }
+                };
+
+            if (tokens.size() == 3) {
+                Face f;
+                ParseToken(tokens[0], f.v[0], f.uv[0]);
+                ParseToken(tokens[1], f.v[1], f.uv[1]);
+                ParseToken(tokens[2], f.v[2], f.uv[2]);
+                modelFaces.push_back(f);
+            }
+            else if (tokens.size() == 4) {
+                Face f1, f2;
+                ParseToken(tokens[0], f1.v[0], f1.uv[0]);
+                ParseToken(tokens[1], f1.v[1], f1.uv[1]);
+                ParseToken(tokens[2], f1.v[2], f1.uv[2]);
+                modelFaces.push_back(f1);
+
+
+                ParseToken(tokens[0], f2.v[0], f2.uv[0]);
+                ParseToken(tokens[2], f2.v[1], f2.uv[1]);
+                ParseToken(tokens[3], f2.v[2], f2.uv[2]);
+                modelFaces.push_back(f2);
+            }
         }
     }
     NormalizeModel();
     CalculateNormals();
     return true;
 }
+
+
+struct Texture {
+    int width = 0, height = 0;
+    std::vector<uint32_t> data;
+
+    Vec3 Sample(float u, float v) const {
+        if (data.empty()) return { 255, 255, 255 };
+
+        u = u - std::floor(u);
+        v = v - std::floor(v);
+
+        int tx = (int)(u * (width - 1));
+        int ty = (int)(v * (height - 1));
+
+        uint32_t color = data[ty * width + tx];
+
+        float r = ((color >> 16) & 0xFF);
+        float g = ((color >> 8) & 0xFF);
+        float b = (color & 0xFF);
+        return { r, g, b };
+    }
+};
+
+bool LoadBMP(const std::string& filename, Texture& tex) {
+    std::ifstream f(filename, std::ios::binary);
+    if (!f.is_open()) return false;
+
+    uint8_t header[54];
+    f.read((char*)header, 54);
+    if (header[0] != 'B' || header[1] != 'M') return false;
+
+    tex.width = *(int*)&header[18];
+    tex.height = *(int*)&header[22];
+    int bpp = *(short*)&header[28];
+
+    int dataOffset = *(int*)&header[10];
+    f.seekg(dataOffset, std::ios::beg);
+
+    int bytesPerPixel = bpp / 8;
+    int rowPadding = (4 - (tex.width * bytesPerPixel) % 4) % 4;
+
+    tex.data.resize(tex.width * tex.height);
+
+    std::vector<uint8_t> rowData(tex.width * bytesPerPixel + rowPadding);
+
+    for (int y = 0; y < tex.height; y++) {
+        f.read((char*)rowData.data(), rowData.size());
+        for (int x = 0; x < tex.width; x++) {
+            int idx = x * bytesPerPixel;
+            uint8_t b = rowData[idx];
+            uint8_t g = rowData[idx + 1];
+            uint8_t r = rowData[idx + 2];
+
+            tex.data[y * tex.width + x] = (r << 16) | (g << 8) | b;
+        }
+    }
+    return true;
+}
+
+Texture diffuseMap;
+Texture specularMap;
+Texture normalMap;
+Texture normalMapTangent;
+
+
 
 std::string OpenFileDialog(HWND owner) {
     OPENFILENAMEA ofn = { 0 };
@@ -207,13 +334,13 @@ Vec3 cameraTarget = { 0, 0, 0 };
 POINT lastMousePos;
 
 struct PointLight {
-    Vec3 pos;    
-    Vec3 color;  
+    Vec3 pos;
+    Vec3 color;
 };
 
 std::vector<PointLight> placedLights;
-bool isFlashlightOn = true;           
-bool showUI = false;                  
+bool isFlashlightOn = true;
+bool showUI = false;
 
 
 int uiFocus = 0;
@@ -285,54 +412,129 @@ void DrawTriangle(Vertex v0, Vertex v1, Vertex v2, uint32_t flatColor, Vec3 camP
                 if (currentDepth < zBuffer[index]) {
                     zBuffer[index] = currentDepth;
 
-
                     if (currentLab == 2) {
                         pixelBuffer[index] = flatColor;
                     }
-
                     else if (currentLab >= 3) {
                         Vec3 fragPos = v0.posWorld * w0 + v1.posWorld * w1 + v2.posWorld * w2;
                         Vec3 fragNorm = (v0.normal * w0 + v1.normal * w1 + v2.normal * w2).normalize();
                         Vec3 V = (camPos - fragPos).normalize();
 
-
-                        Vec3 finalColorVec = currentObjColor * 0.2f;
-
-
-                        auto CalcLight = [&](Vec3 lPos, Vec3 lColor) {
-                            Vec3 L = (lPos - fragPos).normalize();
+                        Vec3 texColor = currentObjColor;
+                        Vec2 fragUV = { 0, 0 };
 
 
-                            float diff = std::max(0.0f, dot(fragNorm, L));
-                            Vec3 diffuse = (currentObjColor * diff);
+                        if (currentLab >= 4) {
+                            float invW0 = 1.0f / v0.posClip.w; float invW1 = 1.0f / v1.posClip.w; float invW2 = 1.0f / v2.posClip.w;
+                            float invW_interp = w0 * invW0 + w1 * invW1 + w2 * invW2;
+                            fragUV.u = (v0.uv.u * invW0 * w0 + v1.uv.u * invW1 * w1 + v2.uv.u * invW2 * w2) / invW_interp;
+                            fragUV.v = (v0.uv.v * invW0 * w0 + v1.uv.v * invW1 * w1 + v2.uv.v * invW2 * w2) / invW_interp;
 
-
-                            float spec = 0.0f;
-                            if (diff > 0.0f) {
-                                Vec3 H = (L + V).normalize();                        
-                                spec = std::pow(std::max(0.0f, dot(fragNorm, H)), 128); 
-                                spec *= std::min(diff * 4.0f, 1.0f);
+                            if (!diffuseMap.data.empty()) {
+                                texColor = diffuseMap.Sample(fragUV.u, fragUV.v);
                             }
-                            Vec3 specular = lColor * (spec * 0.8f);
+                        }
+                        else {
+                            fragUV = v0.uv * w0 + v1.uv * w1 + v2.uv * w2;
+                        }
 
-                            Vec3 lightColorFactor = { lColor.x / 255.0f, lColor.y / 255.0f, lColor.z / 255.0f };
-                            return Vec3{ (diffuse.x + specular.x) * lightColorFactor.x,
-                                         (diffuse.y + specular.y) * lightColorFactor.y,
-                                         (diffuse.z + specular.z) * lightColorFactor.z };
+                        Vec3 baseColorLin = {
+                            std::pow(texColor.x / 255.0f, 2.2f),
+                            std::pow(texColor.y / 255.0f, 2.2f),
+                            std::pow(texColor.z / 255.0f, 2.2f)
+                        };
+
+                        if (currentLab >= 4) {
+                            if (!normalMapTangent.data.empty()) {
+                                Vec3 T = (v0.tangent * w0 + v1.tangent * w1 + v2.tangent * w2).normalize();
+                                Vec3 B = (v0.bitangent * w0 + v1.bitangent * w1 + v2.bitangent * w2).normalize();
+                                Vec3 N = fragNorm;
+                                T = (T - N * dot(T, N)).normalize();
+
+                                Vec3 normPixel = normalMapTangent.Sample(fragUV.u, fragUV.v);
+                                Vec3 localNorm = { (normPixel.x / 255.0f) * 2.0f - 1.0f, (normPixel.y / 255.0f) * 2.0f - 1.0f, (normPixel.z / 255.0f) * 2.0f - 1.0f };
+
+                                fragNorm.x = T.x * localNorm.x + B.x * localNorm.y + N.x * localNorm.z;
+                                fragNorm.y = T.y * localNorm.x + B.y * localNorm.y + N.y * localNorm.z;
+                                fragNorm.z = T.z * localNorm.x + B.z * localNorm.y + N.z * localNorm.z;
+                                fragNorm = fragNorm.normalize();
+                            }
+                            else if (!normalMap.data.empty()) {
+                                Vec3 normPixel = normalMap.Sample(fragUV.u, fragUV.v);
+                                fragNorm.x = (normPixel.x / 255.0f) * 2.0f - 1.0f;
+                                fragNorm.y = (normPixel.y / 255.0f) * 2.0f - 1.0f;
+                                fragNorm.z = (normPixel.z / 255.0f) * 2.0f - 1.0f;
+                                fragNorm = fragNorm.normalize();
+                            }
+                        }
+
+                        Vec3 hdrColor = baseColorLin * 0.02f;
+
+                        auto CalcLight = [&](Vec3 lPos, Vec3 lColor, bool isFlashlight) {
+                            Vec3 lightVec = lPos - fragPos;
+                            float distSq = dot(lightVec, lightVec);
+                            float distance = std::sqrt(distSq);
+
+                            if (distance < 0.001f) distance = 0.001f;
+                            Vec3 L = lightVec * (1.0f / distance);
+
+                            float attenuation = isFlashlight ? 1.0f : 1.0f / (1.0f + 0.5f * distSq);
+
+                            float lightIntensity = isFlashlight ? 1.5f : 10.0f;
+
+                            Vec3 lightColorLin = {
+                                std::pow(lColor.x / 255.0f, 2.2f) * lightIntensity * attenuation,
+                                std::pow(lColor.y / 255.0f, 2.2f) * lightIntensity * attenuation,
+                                std::pow(lColor.z / 255.0f, 2.2f) * lightIntensity * attenuation
                             };
 
-                        if (isFlashlightOn) {
-                            finalColorVec += CalcLight(camPos, currentLightColor);
-                        }
+                            float diff = std::max(0.0f, dot(fragNorm, L));
+                            Vec3 diffuse = baseColorLin * diff;
+
+                            float spec = 0.0f;
+                            float currentSpecularStrength = 0.8f;
+                            if (currentLab >= 4 && !specularMap.data.empty()) {
+                                currentSpecularStrength = specularMap.Sample(fragUV.u, fragUV.v).x / 255.0f;
+                            }
+
+                            if (diff > 0.0f) {
+                                Vec3 H = (L + V).normalize();
+                                spec = std::pow(std::max(0.0f, dot(fragNorm, H)), 256) * std::min(diff * 4.0f, 1.0f);
+                            }
+                            Vec3 specular = { spec * currentSpecularStrength, spec * currentSpecularStrength, spec * currentSpecularStrength };
+
+                            return Vec3{ (diffuse.x + specular.x) * lightColorLin.x,
+                                         (diffuse.y + specular.y) * lightColorLin.y,
+                                         (diffuse.z + specular.z) * lightColorLin.z };
+                            };
 
 
-                        for (const auto& light : placedLights) {
-                            finalColorVec += CalcLight(light.pos, light.color);
-                        }
+                        if (isFlashlightOn) hdrColor += CalcLight(camPos, currentLightColor, true);
+                        for (const auto& light : placedLights) hdrColor += CalcLight(light.pos, light.color, false);
 
-                        int r = std::min(255, (int)finalColorVec.x);
-                        int g = std::min(255, (int)finalColorVec.y);
-                        int b = std::min(255, (int)finalColorVec.z);
+
+                        float exposure = 1.2f;
+                        hdrColor = hdrColor * exposure;
+
+
+                        auto ACESFilm = [](Vec3 x) {
+                            float a = 2.51f, b = 0.03f, c = 2.43f, d = 0.59f, e = 0.14f;
+                            Vec3 res;
+                            res.x = std::clamp((x.x * (a * x.x + b)) / (x.x * (c * x.x + d) + e), 0.0f, 1.0f);
+                            res.y = std::clamp((x.y * (a * x.y + b)) / (x.y * (c * x.y + d) + e), 0.0f, 1.0f);
+                            res.z = std::clamp((x.z * (a * x.z + b)) / (x.z * (c * x.z + d) + e), 0.0f, 1.0f);
+                            return res;
+                            };
+                        Vec3 ldrColor = ACESFilm(hdrColor);
+
+                        float gamma = 1.0f / 2.2f;
+                        ldrColor.x = std::pow(ldrColor.x, gamma);
+                        ldrColor.y = std::pow(ldrColor.y, gamma);
+                        ldrColor.z = std::pow(ldrColor.z, gamma);
+
+                        int r = std::clamp((int)(ldrColor.x * 255.0f), 0, 255);
+                        int g = std::clamp((int)(ldrColor.y * 255.0f), 0, 255);
+                        int b = std::clamp((int)(ldrColor.z * 255.0f), 0, 255);
 
                         pixelBuffer[index] = (r << 16) | (g << 8) | b;
                     }
@@ -360,7 +562,7 @@ int ClipTriangleAgainstNearPlane(Vertex in_tri[3], Vertex out_tri1[3], Vertex ou
 
     auto IntersectPlane = [&](const Vertex& pInside, const Vertex& pOutside) {
         float t = (Z_NEAR - pInside.posClip.w) / (pOutside.posClip.w - pInside.posClip.w);
-        return LerpVertex(pInside, pOutside, t); 
+        return LerpVertex(pInside, pOutside, t);
         };
 
     if (insideCount == 0) return 0;
@@ -403,34 +605,67 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             std::string path = OpenFileDialog(hwnd);
             if (!path.empty()) LoadObj(path);
         }
+        if (wParam == 'T') {
+            OPENFILENAMEA ofn = { 0 };
+            char szFile[260] = { 0 };
+            ofn.lStructSize = sizeof(ofn);
+            ofn.hwndOwner = hwnd;
+            ofn.lpstrFile = szFile;
+            ofn.nMaxFile = sizeof(szFile);
+            ofn.lpstrFilter = "BMP Texture\0*.bmp\0All Files\0*.*\0";
+            if (GetOpenFileNameA(&ofn) == TRUE) LoadBMP(ofn.lpstrFile, diffuseMap);
+        }
+        if (wParam == 'Y') {
+            OPENFILENAMEA ofn = { 0 }; char szFile[260] = { 0 };
+            ofn.lStructSize = sizeof(ofn); ofn.hwndOwner = hwnd;
+            ofn.lpstrFile = szFile; ofn.nMaxFile = sizeof(szFile);
+            ofn.lpstrFilter = "BMP Texture\0*.bmp\0All Files\0*.*\0";
+            if (GetOpenFileNameA(&ofn) == TRUE) LoadBMP(ofn.lpstrFile, specularMap);
+        }
+
+        if (wParam == 'N') {
+            OPENFILENAMEA ofn = { 0 }; char szFile[260] = { 0 };
+            ofn.lStructSize = sizeof(ofn); ofn.hwndOwner = hwnd;
+            ofn.lpstrFile = szFile; ofn.nMaxFile = sizeof(szFile);
+            ofn.lpstrFilter = "BMP Texture\0*.bmp\0All Files\0*.*\0";
+            if (GetOpenFileNameA(&ofn) == TRUE) LoadBMP(ofn.lpstrFile, normalMap);
+        }
+        if (wParam == 'U') {
+            OPENFILENAMEA ofn = { 0 }; char szFile[260] = { 0 };
+            ofn.lStructSize = sizeof(ofn); ofn.hwndOwner = hwnd;
+            ofn.lpstrFile = szFile; ofn.nMaxFile = sizeof(szFile);
+            ofn.lpstrFilter = "BMP Texture\0*.bmp\0All Files\0*.*\0";
+            if (GetOpenFileNameA(&ofn) == TRUE) LoadBMP(ofn.lpstrFile, normalMapTangent);
+        }
+
         if (wParam == 'E') cameraTarget = { 0, 0, 0 };
         if (wParam == 'L') lightDirMobility = !lightDirMobility;
 
         if (currentLab >= 3) {
-            if (wParam == 'F') isFlashlightOn = !isFlashlightOn; 
+            if (wParam == 'F') isFlashlightOn = !isFlashlightOn;
             if (wParam == 'Z' && (GetAsyncKeyState(VK_CONTROL) & 0x8000)) {
-                if (!placedLights.empty()) placedLights.pop_back(); 
+                if (!placedLights.empty()) placedLights.pop_back();
             }
         }
 
-  
+
         if (showUI && uiFocus != 0) {
             std::string* activeStr = (uiFocus == 1) ? &strObjColor : &strLightColor;
 
             if (wParam == VK_BACK && !activeStr->empty()) {
-                activeStr->pop_back(); 
+                activeStr->pop_back();
             }
             else if (wParam == VK_SPACE) {
-                if (activeStr->length() < 15) *activeStr += ' '; 
+                if (activeStr->length() < 15) *activeStr += ' ';
             }
             else if (wParam >= '0' && wParam <= '9') {
                 if (activeStr->length() < 15) *activeStr += (char)wParam;
             }
             else if (wParam >= VK_NUMPAD0 && wParam <= VK_NUMPAD9) {
-                if (activeStr->length() < 15) *activeStr += (char)('0' + (wParam - VK_NUMPAD0)); 
+                if (activeStr->length() < 15) *activeStr += (char)('0' + (wParam - VK_NUMPAD0));
             }
 
-   
+
             if (uiFocus == 1) currentObjColor = ParseColor(strObjColor);
             if (uiFocus == 2) currentLightColor = ParseColor(strLightColor);
         }
@@ -441,7 +676,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             if (wParam == '3') currentLab = 3;
             if (wParam == '4') currentLab = 4;
 
- 
+
             if (wParam == VK_SPACE && isFlashlightOn && currentLab >= 3) {
                 Vec3 camPos = cameraTarget + Vec3{ cameraDist * std::sin(cameraYaw) * std::cos(cameraPitch),
                                                    cameraDist * std::sin(cameraPitch),
@@ -557,8 +792,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     bmi.bmiHeader.biCompression = BI_RGB;
 
 
-    modelVertices = {{-1,-1,1}, {1,-1,1}, {1,-1,-1},{-1,-1,-1},{0,1,0}};
-    modelFaces = {{0,1,4},{1,2,4},{2,3,4},{3,0,4},{0,3,2},{0,2,1}};
+    modelVertices = { {-1,-1,1}, {1,-1,1}, {1,-1,-1},{-1,-1,-1},{0,1,0} };
+    modelFaces = { {0,1,4},{1,2,4},{2,3,4},{3,0,4},{0,3,2},{0,2,1} };
     NormalizeModel();
     CalculateNormals();
 
@@ -600,11 +835,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
 
                     Vec3 flatNormal = cross(v1 - v0, v2 - v0).normalize();
 
-                    // Отсечение задних граней (Backface Culling)
                     if (currentLab >= 2) {
                         Vec3 viewDir = (camPos - v0).normalize();
                         if (dot(flatNormal, viewDir) < 0.0f) {
-                            continue; 
+                            continue;
                         }
                     }
 
@@ -625,16 +859,42 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
                     }
 
 
+
+                    Vec2 uv0 = rawUVs.empty() ? Vec2{ 0,0 } : rawUVs[face.uv[0]];
+                    Vec2 uv1 = rawUVs.empty() ? Vec2{ 0,0 } : rawUVs[face.uv[1]];
+                    Vec2 uv2 = rawUVs.empty() ? Vec2{ 0,0 } : rawUVs[face.uv[2]];
+
+                    Vec3 edge1 = v1 - v0;
+                    Vec3 edge2 = v2 - v0;
+                    Vec2 deltaUV1 = uv1 - uv0;
+                    Vec2 deltaUV2 = uv2 - uv0;
+
+                    float f = 1.0f / (deltaUV1.u * deltaUV2.v - deltaUV2.u * deltaUV1.v);
+
+                    Vec3 tangent = { 0,0,0 };
+                    Vec3 bitangent = { 0,0,0 };
+
+                    if (!rawUVs.empty()) {
+                        tangent.x = f * (deltaUV2.v * edge1.x - deltaUV1.v * edge2.x);
+                        tangent.y = f * (deltaUV2.v * edge1.y - deltaUV1.v * edge2.y);
+                        tangent.z = f * (deltaUV2.v * edge1.z - deltaUV1.v * edge2.z);
+                        tangent = tangent.normalize();
+
+                        bitangent.x = f * (-deltaUV2.u * edge1.x + deltaUV1.u * edge2.x);
+                        bitangent.y = f * (-deltaUV2.u * edge1.y + deltaUV1.u * edge2.y);
+                        bitangent.z = f * (-deltaUV2.u * edge1.z + deltaUV1.u * edge2.z);
+                        bitangent = bitangent.normalize();
+                    }
+
                     Vertex verts[3];
-    
-                    verts[0] = { MultiplyMV(vp, {v0.x, v0.y, v0.z, 1.0f}), v0, n0 };
-                    verts[1] = { MultiplyMV(vp, {v1.x, v1.y, v1.z, 1.0f}), v1, n1 };
-                    verts[2] = { MultiplyMV(vp, {v2.x, v2.y, v2.z, 1.0f}), v2, n2 };
+                    verts[0] = { MultiplyMV(vp, {v0.x, v0.y, v0.z, 1.0f}), v0, n0, uv0, tangent, bitangent };
+                    verts[1] = { MultiplyMV(vp, {v1.x, v1.y, v1.z, 1.0f}), v1, n1, uv1, tangent, bitangent };
+                    verts[2] = { MultiplyMV(vp, {v2.x, v2.y, v2.z, 1.0f}), v2, n2, uv2, tangent, bitangent };
 
                     Vertex clippedTriangles[2][3];
                     int numTriangles = ClipTriangleAgainstNearPlane(verts, clippedTriangles[0], clippedTriangles[1]);
 
- 
+
                     for (int t = 0; t < numTriangles; t++) {
 
 
@@ -642,7 +902,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
                             float invW = 1.0f / clippedTriangles[t][i].posClip.w;
                             clippedTriangles[t][i].posClip.x = (clippedTriangles[t][i].posClip.x * invW + 1.0f) * 0.5f * screenWidth;
                             clippedTriangles[t][i].posClip.y = (1.0f - clippedTriangles[t][i].posClip.y * invW) * 0.5f * screenHeight;
-                            clippedTriangles[t][i].posClip.z = clippedTriangles[t][i].posClip.z * invW; 
+                            clippedTriangles[t][i].posClip.z = clippedTriangles[t][i].posClip.z * invW;
                         }
 
 
@@ -681,7 +941,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
                 }
             }
 
-    
+
             if (showUI) {
                 int uiX = screenWidth - 250;
                 int uiY = 20;
@@ -723,4 +983,4 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     delete[] zBuffer;
     delete[] pixelBuffer;
     return 0;
-}// PBR gamma corection tone mapping (ACES HILL)
+}//  PBR gamma corection tone mapping (ACES HILL)
